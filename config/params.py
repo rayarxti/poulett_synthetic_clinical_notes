@@ -5,11 +5,11 @@
 PARAMS = {
     "pipeline_config": {
         "TEST_MODE": False, # If True, runs pipeline in test mode and generates one clinical note per patient
-        "model" : "gpt-6-luna", # Use "vllm:Qwen/Qwen3.5-27B" to run the model locally with vLLM.
+        "model" : "vllm:Qwen/Qwen3.5-27B", # Use "vllm:Qwen/Qwen3.5-27B" / "gpt-6-luna" to run the model locally with vLLM / with OpenAI.
         "generate_patient_information": True, # If True, generate patient information
         "generate_admission_information": True, # If True, generate admission details for patients
         "generate_patient_journey": True, # If True, generate patient journey
-        "number_of_generations": 15, # The number of patient journeys to generate
+        "number_of_generations": 4558, # The number of patient journeys to generate
         "admission_start": "2026-01-01", # The start of the range of when admissions can happen.
         "admission_end": "2026-12-31", # The start of the range of when admissions end. 
         "elective_start_hour": 7, # The starting hour for elective admissions. (This is 24 hrs)
@@ -42,7 +42,7 @@ PARAMS = {
         "elective_admissions_dataset" : "example_elective_admissions_data", # Name of dataset to read elective admissions
         "emergency_admissions_dataset" : "example_emergency_admissions_data", # Name of dataset to read emergency admissions
         "patients_input_dataset" : "example_names_input_data", # Name of dataset containing patients input data, such as names
-        "nsduh_training_profiles_path" : "../sud_dsm5_synthetic_clinical_note/NSDUH-2021_2024-DS0001-bndl-data-tsv_v1/synthetic_output/train.json",
+        "nsduh_training_profiles_path" : "./seed_patients.json",
         "nsduh_index_date" : "2025-12-01", # The index date used to anchor NSDUH visit-month offsets
     },
 }

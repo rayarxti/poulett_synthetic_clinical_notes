@@ -58,7 +58,7 @@ Install the `vllm` Python package in the notebook's environment on a supported L
 
 Set `model` in `config/params.py` to `vllm:Qwen/Qwen3.5-27B` before running the notebook. The `vllm:` prefix also accepts a local model path. The pipeline loads the model in Python and uses its chat template for each conversation. For Qwen3.5, the pipeline disables thinking mode so the response contains the requested output directly. [vLLM offline chat example](https://docs.vllm.ai/en/stable/examples/basic/offline_inference/)
 
-Set `VLLM_TENSOR_PARALLEL_SIZE` to split the model across multiple GPUs, or `VLLM_MAX_MODEL_LEN` to set a context limit that fits your hardware. For example, set `VLLM_MAX_MODEL_LEN=32768` to cap the context at 32,768 tokens. `VLLM_MAX_TOKENS` caps generated tokens per response and defaults to `8192`.
+By default, vLLM uses all visible GPUs and sets `gpu_memory_utilization` to `0.9`. Set `VLLM_TENSOR_PARALLEL_SIZE` to override the number of GPUs used, or `VLLM_MAX_MODEL_LEN` to set a context limit that fits your hardware. For example, set `VLLM_MAX_MODEL_LEN=32768` to cap the context at 32,768 tokens. `VLLM_MAX_TOKENS` caps generated tokens per response and defaults to `8192`.
 
 ### Patient JSONL output
 

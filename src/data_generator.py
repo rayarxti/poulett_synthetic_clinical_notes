@@ -1,7 +1,8 @@
 from src.prompts import patient_and_admission_prompts, patient_journey_prompts, clinical_note_prompts
 from src.doc_templates import document_templates, template_sections_to_combine
 from src.dataset_utils import generate_staff_gmc_and_pin, add_sign_off_to_note, prepare_note_data, prepare_patient_data, prepare_admission_data, prepare_encounter_data, prepare_evaluation_data, write_dataset, format_note, get_journey_evaluation_details, generate_staff_gmc_and_pin
-from src.dataset_utils import prepare_patient_record
+from src.dataset_utils import prepare_longitudinal_patient_record, prepare_patient_record
+from src.processing import call_llm_batch, initialize_vllm
 from src.processing import call_llm, call_llm_async, read_write_data, clean_outputs, remove_failures, clean_int, combine_patients_and_admissions, clean_patient_details, combine_template_sections, add_abbreviations_to_dict, add_typos_to_dict, normalise_array_struct_column, create_admission_window, random_24_hour_time, build_output_info
 from config.params import PARAMS
 from config.config import CONFIG
@@ -33,6 +34,29 @@ DSM5_CRITERION_ORDER = (
     "C10 - Tolerance",
     "C11 - Withdrawal",
 )
+FOLLOW_UP_EVENT = "substance-use follow-up"
+VISIT_NOTE_BATCH_SIZE = 16
+
+
+def visit_note_prompt(patient, visit):
+    findings = {
+        label.split(" - ", 1)[1]: status
+        for label, status in zip(DSM5_CRITERION_ORDER, visit["status"], strict=True)
+    }
+    visit_data = {
+        "date": visit["visit_date"],
+        "patient_age": patient["age"],
+        "substance_assessed": patient["target_substance"],
+        "findings": findings,
+    }
+    return (
+        "Write one concise synthetic outpatient substance-use follow-up note in plain text. "
+        "Describe this visit only. Express positive and negative findings in clinical "
+        "language and omit unknown findings (null). Do not add unsupported symptoms, "
+        "test results, medication, diagnoses, or future events. Do not include criterion "
+        "codes or an overall DSM-5 severity label. Return only the note.\n\n"
+        + json.dumps(visit_data, ensure_ascii=False)
+    )
 
 
 def add_calendar_months(value, months):
@@ -427,13 +451,16 @@ class generate_admissions():
                     self.generate_emergency_admission_prompt(patient_information)
                 )
 
+        if prompts:
+            await initialize_vllm(self.model)
         tasks = [call_llm_async(prompt, self.model) for prompt in prompts]
-        
+
         all_admissions = await asyncio.gather(*tasks)
         
         return all_admissions
 
-    def select_trajectory_visit(self, patient_details):
+    @staticmethod
+    def select_trajectory_visit(patient_details, visit_index=None):
         has_visit_months = "visit_months" in patient_details
         has_trajectory = "trajectory" in patient_details
         if not has_visit_months and not has_trajectory:
@@ -458,7 +485,8 @@ class generate_admissions():
                 "DSM-5 criterion labels"
             )
 
-        visit_index = random.randrange(len(visit_months))
+        if visit_index is None:
+            visit_index = random.randrange(len(visit_months))
         visit_month = visit_months[visit_index]
         status = trajectory[visit_index]
         if not isinstance(visit_month, int) or not 1 <= visit_month <= 12:
@@ -483,7 +511,6 @@ class generate_admissions():
             PARAMS["pipeline_config"]["nsduh_index_date"], "%Y-%m-%d"
         )
         visit_date = add_calendar_months(index_date, visit_month)
-        visit_data = visit_date.replace(day=random.randint(1, 28))
         chief_complaint_addendum = (
             f"{patient_details.get('target_substance', 'substance')} use with DSM-5 criteria "
             f"endorsed at month {visit_month}: {', '.join(positive_criteria)}"
@@ -499,6 +526,14 @@ class generate_admissions():
             "positive_dsm5_criteria": positive_criteria,
             "chief_complaint_addendum": chief_complaint_addendum,
         }
+
+    @classmethod
+    def trajectory_visits(cls, patient):
+        months = patient.get("visit_months") or []
+        if not months or len(set(months)) != len(months):
+            raise ValueError(f"Patient {patient['patient_id']} must have distinct visit months.")
+        visits = [cls.select_trajectory_visit(patient, index) for index in range(len(months))]
+        return sorted(visits, key=lambda visit: visit["visit_date"])
 
     def get_patient_admission_date(self, patient_details):
         visit = patient_details.get("admission_trajectory_visit")
@@ -733,9 +768,33 @@ class generate_admissions():
 
     async def run(self, return_output=False):
         if self.generate_admission_information:
-            print(f'Generating {self.number_of_generations} admissions...', end = " ")
-            
             patients_information = [json.loads(patient_row.iloc[0]) for i, patient_row in self.patients.iterrows()]
+            if patients_information and all("visit_months" in patient or "trajectory" in patient for patient in patients_information):
+                visits = []
+                for patient in patients_information:
+                    for visit in self.trajectory_visits(patient):
+                        visits.append(json.dumps({
+                            "patient_id": patient["patient_id"],
+                            "date": visit["visit_date"],
+                            "time": "09:00",
+                            "method": "Outpatient follow-up",
+                            "ward": "Outpatient",
+                            "bed_location": "",
+                            "expected_length_of_stay": "0",
+                            "trajectory_visit": visit,
+                            "trajectory_index_date": visit["index_date"],
+                            "trajectory_visit_month": visit["visit_month"],
+                            "trajectory_visit_date": visit["visit_date"],
+                            "trajectory_status": visit["status"],
+                            "positive_dsm5_criteria": visit["positive_dsm5_criteria"],
+                        }))
+                self.list_of_admissions_df = pd.DataFrame(visits)
+                print(f"Prepared {len(visits)} visits for {len(patients_information)} patients.")
+                if return_output:
+                    return self.list_of_admissions_df
+                return
+
+            print(f'Generating {self.number_of_generations} admissions...', end = " ")
 
             admissions_information = await self.generate_all_admissions(patients_information)
             admissions_information = clean_outputs(admissions_information,"dictionary",self.model)
@@ -1122,6 +1181,21 @@ class generate_journeys():
 
 
     async def run(self, get_lengths = True, return_outputs = False):
+        if self.generate_patient_journey:
+            visits = [json.loads(row) for row in self.admissions.iloc[:, 0]]
+            if visits and all("trajectory_visit" in visit for visit in visits):
+                journeys = [[json.dumps({
+                    "event_type": FOLLOW_UP_EVENT,
+                    "date": visit["date"],
+                    "time": visit["time"],
+                })] for visit in visits]
+                self.patient_journeys_df = pd.DataFrame(journeys)
+                self.filter_journeys_df = self.patient_journeys_df
+                self.list_of_staff_personas_df = pd.DataFrame(["{}"] * len(journeys))
+                self.set_new_hospital_staff = False
+                if return_outputs:
+                    return journeys
+                return
         """
         Creates patient journeys by:
         
@@ -1448,7 +1522,7 @@ class generate_clinical_notes():
         prompts = []
         previous_events = []
         
-        for i, journey_event in enumerate(journey_events):
+        for i, journey_event in enumerate(journey_events[:1]):
             if isinstance(journey_event["staff"], list):
                 staff_member = journey_event["staff"][0]
             elif isinstance(journey_event["staff"], str):
@@ -1594,6 +1668,27 @@ class generate_clinical_notes():
         Generates clinical notes for each step of a patients journey.
         """
         if self.generate_notes:
+            if self.patients_and_admissions and all(
+                "trajectory_visit" in row["admission_details"] for row in self.patients_and_admissions
+            ):
+                documents = []
+                for start in range(0, len(self.patients_and_admissions), VISIT_NOTE_BATCH_SIZE):
+                    rows = self.patients_and_admissions[start:start + VISIT_NOTE_BATCH_SIZE]
+                    prompts = [visit_note_prompt(row, row["admission_details"]["trajectory_visit"]) for row in rows]
+                    responses = await call_llm_batch(prompts, self.model)
+                    for _, response in zip(rows, responses, strict=True):
+                        text = (response or "").strip()
+                        note = {
+                            "note_subject": "Substance-use follow-up",
+                            "note_type": FOLLOW_UP_EVENT,
+                            "Content": text,
+                        } if text else None
+                        documents.append([json.dumps(note)])
+                    print(f"Processed {len(documents)}/{len(self.patients_and_admissions)} visit notes.", flush=True)
+                self.final_patient_notes_df = pd.DataFrame(documents)
+                if return_output:
+                    return documents
+                return
 
             if self.TEST_MODE:
                 print("TEST MODE: Generating 1 clinical note per patient")
@@ -1607,7 +1702,7 @@ class generate_clinical_notes():
                 journeys.iterrows(), enumerate(self.patients_and_admissions), self.staff_personas.iterrows()):
                 print(f"Patient {patient_i}:", end  = " ")
     
-                journey_row = [json.loads(journey) for journey in journey_row if not pd.isna(journey)]
+                journey_row = [json.loads(journey) for journey in journey_row if not pd.isna(journey)][:1]
                 persona_row = json.loads(persona_row.iloc[0])
                 patient_row = clean_patient_details(patient_row)
 
@@ -1758,11 +1853,11 @@ class add_augmentations():
             print(f"Patient {notes_i}")
             augmented_notes = []
 
-            for note_i, note in enumerate(notes_row.iloc[:len(journey_row)]):
+            for note_i, note in enumerate(notes_row.iloc[:min(1, len(journey_row))]):
                 print(f"Note: {note_i}:", end = " ")
                 note = None if pd.isna(note) else json.loads(note)
 
-                if note and "FAILURE" not in note and any([self.add_abbreviations_to_content,
+                if note and journey_row[note_i]["event_type"] != FOLLOW_UP_EVENT and "FAILURE" not in note and any([self.add_abbreviations_to_content,
                                                     self.add_abbreviations_to_headings,	
                                                     self.add_signature]):
 
@@ -1875,13 +1970,14 @@ class save_final_outputs():
         version_tag,
         patient_json_dir=None,
     ):
-        patients_output_data = []
+        patients_output_data = {}
         admissions_output_data = []
         encounters_output_data = []
         notes_output_data = []
         evaluation_output_data = []
         journey_metrics = []
         patient_records = []
+        longitudinal_histories = {}
         if patient_json_dir is None:
             output_root = Path(__file__).resolve().parents[1] / "data" / "patient_json"
             patient_json_dir = (output_root / version_tag).resolve()
@@ -1898,8 +1994,8 @@ class save_final_outputs():
         )
         for patient_admission, journey_row, notes_row in input_rows:
             journey = [json.loads(event) for event in journey_row if not pd.isna(event)]
-            notes = [None if pd.isna(note) else json.loads(note) for note in notes_row[:len(journey)]]
-            exported_journey = journey[:1] if PARAMS["pipeline_config"]["TEST_MODE"] else journey
+            exported_journey = journey[:1]
+            notes = [None if pd.isna(note) else json.loads(note) for note in notes_row[:len(exported_journey)]]
             target_visit_time = None
             index_date = patient_admission["admission_details"].get("trajectory_index_date")
             if not index_date and patient_admission.get("visit_months"):
@@ -1908,15 +2004,26 @@ class save_final_outputs():
                 # History uses months 1 through 12, followed by the target assessment.
                 target_date = add_calendar_months(datetime.fromisoformat(index_date), 13)
                 target_visit_time = target_date.strftime("%Y-%m-%d 00:00:00")
-            patient_records.append(prepare_patient_record(
-                patient_admission, exported_journey, notes[:len(exported_journey)], target_visit_time
-            ))
+            admission_details = patient_admission["admission_details"]
+            patient_id = patient_admission["patient_id"]
+            if "trajectory_visit" in admission_details:
+                visit_time = f"{admission_details['date']} {admission_details['time']}:00"
+                note = notes[0] if notes else None
+                text = format_note(note).strip() if note and "FAILURE" not in note else None
+                _, _, visits = longitudinal_histories.setdefault(
+                    patient_id, (patient_admission, target_visit_time, [])
+                )
+                visits.append((visit_time, text))
+            else:
+                patient_records.append(prepare_patient_record(
+                    patient_admission, exported_journey, notes, target_visit_time
+                ))
 
             patient_admission["admission_details"]["admission_id"] = str(uuid.uuid4())
             patient_admission["admission_details"]["encounter_id"] = str(uuid.uuid4())
 
             patient_data = prepare_patient_data(patient_admission)
-            patients_output_data.append(patient_data.copy())
+            patients_output_data.setdefault(patient_id, patient_data.copy())
             
             # admission
             admission_data = prepare_admission_data(
@@ -1941,7 +2048,7 @@ class save_final_outputs():
                 journey_metrics.append(journey_eval)
             
             # clinical notes and journeys
-            for event, note in zip(journey, notes):
+            for event, note in zip(exported_journey, notes):
                 if note:
                     note_with_metadata = prepare_note_data(patient_admission,
                                                        event,
@@ -1957,6 +2064,10 @@ class save_final_outputs():
                                                    current_time)
                     evaluation_output_data.append(evaluation_data.copy())
 
+        patient_records.extend(
+            prepare_longitudinal_patient_record(patient, visits, target_visit_time)
+            for patient, target_visit_time, visits in longitudinal_histories.values()
+        )
         evaluation_output_df = pd.DataFrame(evaluation_output_data)
         if not evaluation_output_df.empty:
             evaluation_output_df = normalise_array_struct_column(evaluation_output_df, "journey")
@@ -1964,7 +2075,7 @@ class save_final_outputs():
         # Saving
         print("Saving Data...", end  = " ")
         if self.generate_patient_information:
-            write_dataset(patients_output_data, "patients_output", True)
+            write_dataset(list(patients_output_data.values()), "patients_output", True)
         write_dataset(admissions_output_data, "admissions", True)
         write_dataset(encounters_output_data, "encounters", True)
         write_dataset(journey_metrics, "journey_metrics", True)

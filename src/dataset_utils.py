@@ -13,12 +13,6 @@ from src.processing import read_write_data
 
 def prepare_patient_record(patient, journey, notes, target_visit_time):
     """Build the prediction record for one patient."""
-    criteria = patient.get("dsm5_criteria") or {}
-    severity = None
-    if criteria:
-        positive_count = sum(value is True or value == "Yes" for value in criteria.values())
-        severity = ("none", "mild", "moderate", "severe")[min(positive_count // 2, 3)]
-
     texts = [format_note(note).strip() for note in notes if note and "FAILURE" not in note]
     accepted = bool(journey) and len(journey) == len(texts) == len(notes) and all(texts)
     history = ""
@@ -38,19 +32,43 @@ def prepare_patient_record(patient, journey, notes, target_visit_time):
             "\n\n".join(texts),
         ))
 
+    return build_patient_prediction_record(
+        patient, history, target_visit_time, int(accepted), 1,
+    )
+
+
+def build_patient_prediction_record(patient, history, target_visit_time, accepted_count, visit_count):
+    """Use the same prediction schema and labels for both generation modes."""
+    criteria = patient.get("dsm5_criteria") or {}
+    severity = None
+    if criteria:
+        positive_count = sum(value is True or value == "Yes" for value in criteria.values())
+        severity = ("none", "mild", "moderate", "severe")[min(positive_count // 2, 3)]
     label = {
         "sud_substance": patient.get("target_substance") if severity != "none" else None,
         "severity": severity,
     }
     return {
         "patient_id": patient.get("nsduh_synthetic_id") or patient["patient_id"],
-        "success_flag": "FS" if accepted else "PS",
+        "success_flag": "FS" if accepted_count and accepted_count == visit_count else "PS",
         "history": history,
         "label": label,
         "target_text": json.dumps(label, ensure_ascii=False, separators=(",", ":")),
         "target_visit_time": target_visit_time,
-        "accepted_visit_count": int(accepted),
+        "accepted_visit_count": accepted_count,
     }
+
+
+def prepare_longitudinal_patient_record(patient, visits, target_visit_time):
+    """Build a chronological history from the successful notes."""
+    history = []
+    for visit_time, text in sorted(visits, key=lambda visit: visit[0]):
+        if text:
+            number = len(history) + 1
+            history.append(f"Visit {number}:\nVisit time: {visit_time}\nVisit note {number}:\n{text}")
+    return build_patient_prediction_record(
+        patient, "\n\n".join(history), target_visit_time, len(history), len(visits)
+    )
 
 
 def prepare_note_data(patient_information, event, note):
@@ -167,7 +185,9 @@ def prepare_admission_data(
     admission_data["rv_group_ids"] = [""]
     admission_data["rv_modules"] = [""]
     admission_data["admission_id"] = patient_information["admission_details"]["admission_id"]
-    admission_data["admission_status"] = "Admitted"
+    admission_data["admission_status"] = (
+        "Outpatient" if "trajectory_visit" in admission_details else "Admitted"
+    )
     admission_data["admission_source_hospital_provider_spell"] = version   
     admission_data["admission_method"] = patient_information["admission_details"]["method"]
     
@@ -193,11 +213,11 @@ def prepare_admission_data(
     admission_data["admission_title"] = f"{admission_data['full_name']} | {admission_data['date_of_birth'].strftime('%d-%m-%Y')}"
     
 
-    bed_digits = "".join(filter(str.isdigit, patient_information["admission_details"]["bed_location"]))
-    bed_suffix = bed_digits[-2:] if len(bed_digits) >= 2 else bed_digits
-    admission_data["bed_location"] = (
-        f"{patient_information['admission_details']['ward']} · Bay {bed_suffix} · Bed {patient_information['admission_details']['bed_location']}"
-    )
+    bed_location = admission_details["bed_location"]
+    if bed_location:
+        bed_digits = "".join(filter(str.isdigit, bed_location))
+        bed_suffix = bed_digits[-2:] if len(bed_digits) >= 2 else bed_digits
+        admission_data["bed_location"] = f"{admission_details['ward']} · Bay {bed_suffix} · Bed {bed_location}"
 
     admission_data["admission_timestamp"] = parse_and_normalize_datetime(admission_datetime)
     admission_data["mrn"] = patient_information["medical_record_number"]

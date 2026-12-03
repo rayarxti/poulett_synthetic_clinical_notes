@@ -39,6 +39,8 @@ _vllm_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vllm")
 
 @cache
 def _load_vllm_model(model):
+    if not model:
+        raise ValueError("Specify a model ID or path after 'vllm:'.")
     try:
         from vllm import LLM
     except ModuleNotFoundError as exc:
@@ -46,16 +48,48 @@ def _load_vllm_model(model):
             raise
         raise RuntimeError("Install the vllm Python package to use a 'vllm:' model.") from exc
 
+    from torch.cuda import device_count
+
+    parallel_size = os.getenv("VLLM_TENSOR_PARALLEL_SIZE")
+    tensor_parallel_size = int(parallel_size) if parallel_size else max(1, device_count())
+    if tensor_parallel_size < 1:
+        raise ValueError("VLLM_TENSOR_PARALLEL_SIZE must be positive.")
+
+    model_name = model.lower()
+    is_qwen_27b = "qwen" in model_name and "27b" in model_name
     engine_options = {
-        "tensor_parallel_size": int(os.getenv("VLLM_TENSOR_PARALLEL_SIZE", "1")),
+        "tensor_parallel_size": tensor_parallel_size,
+        "trust_remote_code": os.getenv("VLLM_TRUST_REMOTE_CODE", "1") == "1",
+        "dtype": "bfloat16" if is_qwen_27b else "auto",
     }
-    max_model_len = os.getenv("VLLM_MAX_MODEL_LEN")
+    gpu_memory_utilization = os.getenv("VLLM_GPU_MEMORY_UTILIZATION", 0.55)
+    if gpu_memory_utilization:
+        engine_options["gpu_memory_utilization"] = float(gpu_memory_utilization)
+    max_model_len = os.getenv("VLLM_MAX_MODEL_LEN") or ("65536" if is_qwen_27b else None)
     if max_model_len:
         engine_options["max_model_len"] = int(max_model_len)
-    return LLM(model=model, **engine_options)
+    max_num_seqs = os.getenv("VLLM_MAX_NUM_SEQS") or ("128" if is_qwen_27b else None)
+    if max_num_seqs:
+        engine_options["max_num_seqs"] = int(max_num_seqs)
+    try:
+        engine = LLM(model=model, **engine_options)
+    except Exception as exc:
+        raise RuntimeError(
+            f"vLLM initialization failed for {model!r} with tensor_parallel_size={tensor_parallel_size}: {exc}"
+        ) from exc
+    if engine is None:
+        raise RuntimeError(f"vLLM did not initialize an engine for {model!r}.")
+    return engine
 
 
-def _generate_vllm_chat(engine, model, messages, temperature, max_tokens):
+async def initialize_vllm(model: str) -> None:
+    """Start the local engine once before a stage queues concurrent requests."""
+    if model.startswith("vllm:"):
+        model_id = model.removeprefix("vllm:").strip()
+        await asyncio.get_running_loop().run_in_executor(_vllm_worker, _load_vllm_model, model_id)
+
+
+def _generate_vllm_chats(engine, model, conversations, temperature, max_tokens):
     from vllm import SamplingParams
 
     if temperature is None:
@@ -63,14 +97,49 @@ def _generate_vllm_chat(engine, model, messages, temperature, max_tokens):
         sampling_params.max_tokens = max_tokens
     else:
         sampling_params = SamplingParams(temperature=temperature, max_tokens=max_tokens)
-    template_kwargs = {"enable_thinking": False} if "qwen3.5" in model.lower() else None
-    outputs = engine.chat(
-        messages,
+    template_kwargs = {"enable_thinking": False} if "qwen3.5" in model.lower() else {}
+    tokenizer = engine.get_tokenizer()
+    prompts = [
+        {"prompt_token_ids": tokenizer.apply_chat_template(
+            messages,
+            tokenize=True,
+            return_dict=False,
+            add_generation_prompt=True,
+            **template_kwargs,
+        )}
+        for messages in conversations
+    ]
+    outputs = engine.generate(
+        prompts,
         sampling_params=sampling_params,
-        chat_template_kwargs=template_kwargs,
         use_tqdm=False,
     )
-    return outputs[0].outputs[0].text
+    return [output.outputs[0].text for output in outputs]
+
+
+def _generate_vllm_chat(engine, model, messages, temperature, max_tokens):
+    return _generate_vllm_chats(engine, model, [messages], temperature, max_tokens)[0]
+
+
+def _generate_local_prompt_batch(model, prompts):
+    engine = _load_vllm_model(model)
+    max_tokens = int(os.getenv("VLLM_MAX_TOKENS", "8192"))
+    if max_tokens < 1:
+        raise ValueError("VLLM_MAX_TOKENS must be positive.")
+    conversations = [[{"role": "user", "content": prompt}] for prompt in prompts]
+    return _generate_vllm_chats(engine, model, conversations, 0.7, max_tokens)
+
+
+async def call_llm_batch(prompts, model):
+    """Generate one response per prompt, in input order."""
+    if not prompts:
+        return []
+    if model.startswith("vllm:"):
+        model_id = model.removeprefix("vllm:").strip()
+        return await asyncio.get_running_loop().run_in_executor(
+            _vllm_worker, _generate_local_prompt_batch, model_id, prompts
+        )
+    return await asyncio.gather(*(call_llm_async(prompt, model) for prompt in prompts))
 
 
 def call_llm(prompt: str, model: str = "gpt-6-luna", temp = None, max_attempts: int = 5, chat_history = None) -> str | None:
@@ -108,9 +177,7 @@ def call_llm(prompt: str, model: str = "gpt-6-luna", temp = None, max_attempts: 
     local_vllm = model.startswith("vllm:")
     if local_vllm:
         model = model.removeprefix("vllm:").strip()
-        if not model:
-            raise ValueError("Specify a model ID or path after 'vllm:'.")
-        max_tokens = int(os.getenv("VLLM_MAX_TOKENS", "8192"))
+        max_tokens = int(os.getenv("VLLM_MAX_TOKENS", "65536"))
         if max_tokens < 1:
             raise ValueError("VLLM_MAX_TOKENS must be positive.")
         engine = _vllm_worker.submit(_load_vllm_model, model).result()
@@ -138,6 +205,9 @@ def call_llm(prompt: str, model: str = "gpt-6-luna", temp = None, max_attempts: 
             if not content or not content.strip():
                 raise ValueError("The model returned no response text.")
             return content
+        except AttributeError as exc:
+            backend = "vLLM" if local_vllm else "OpenAI"
+            raise RuntimeError(f"{backend} generation failed for model {model!r}: {exc}") from exc
         except Exception as e:
             print(f"LLM call failed with error: {e} on attempt {attempt + 1}/{max_attempts}.")
             if attempt + 1 < max_attempts:
@@ -559,27 +629,22 @@ def update_nested_value(d, target_key, extra_value):
 
 
 def combine_patients_and_admissions(patient_df, admission_df):
-    
-    patients_and_admissions = []
+    patients = [json.loads(row) for row in patient_df.iloc[:, 0]]
+    admissions = [json.loads(row) for row in admission_df.iloc[:, 0]]
+    if all("patient_id" in record for record in (*patients, *admissions)):
+        patients_by_id = {patient["patient_id"]: patient for patient in patients}
+        if len(patients_by_id) != len(patients):
+            raise ValueError("Duplicate patient IDs in the patient dataset.")
+        pairs = ((patients_by_id[admission["patient_id"]], admission) for admission in admissions)
+    else:
+        pairs = zip(patients, admissions, strict=True)
 
-    remove_admission_keys = [
-        "diagnosis_confirmed_by", "novel_disease",
-    ]
-    
-    for row_index in range(len(patient_df)):
-        patient = json.loads(patient_df.iloc[row_index, 0])
-        admission = json.loads(admission_df.iloc[row_index, 0])
-        
-        # Remove unwanted keys if they exist
-        for key in remove_admission_keys:
-            admission.pop(key, None)
-        
-        # Just keep the admission as-is, no swapping logic
-        joint_details = patient
-        joint_details["admission_details"] = admission
-        patients_and_admissions.append(joint_details)
-        
-    return patients_and_admissions
+    combined = []
+    for patient, admission in pairs:
+        admission.pop("diagnosis_confirmed_by", None)
+        admission.pop("novel_disease", None)
+        combined.append({**patient, "admission_details": admission})
+    return combined
 
 
 
